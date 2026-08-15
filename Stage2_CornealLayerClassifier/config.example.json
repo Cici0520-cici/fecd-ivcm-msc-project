@@ -1,0 +1,54 @@
+{
+  "active_profile": "linux",
+  "profiles": {
+    "linux": {
+      "raw_image_root": "/media/pontikos_nas2/ShaneLiu/MSc/For_full_dataset/ivcm_images_metadata_full",
+      "deduped_csv_path": "/media/pontikos_nas2/ShaneLiu/MSc/For_full_dataset/ivcm_image_metadata_with_time_full_DEDUPED.csv",
+      "stage1_clean_csv": "/home/schen/FECD_Project/Stage1_NoiseFilter/pure_cornea_dataset_safe.csv",
+      "label_csv_files": [
+        "/home/schen/data/processed/batch_1_dataset.csv",
+        "/home/schen/data/processed/batch_2_dataset.csv",
+        "/home/schen/data/processed/batch_3_dataset.csv",
+        "/home/schen/data/processed/batch_4_dataset.csv"
+      ],
+      "output_dir": "/home/schen/FECD_Project/Stage2_EndotheliumFilter"
+    },
+    "windows": {
+      "raw_image_root": "C:/Users/11983/Documents/FECD_Project/data/ivcm_images_metadata_full",
+      "deduped_csv_path": "C:/Users/11983/Documents/FECD_Project/data/ivcm_image_metadata_with_time_full_DEDUPED.csv",
+      "stage1_clean_csv": "C:/Users/11983/Documents/FECD_Project/Stage1_NoiseFilter/pure_cornea_dataset_safe.csv",
+      "label_csv_files": [
+        "C:/Users/11983/Documents/FECD_Project/data/processed/batch_1_dataset.csv",
+        "C:/Users/11983/Documents/FECD_Project/data/processed/batch_2_dataset.csv",
+        "C:/Users/11983/Documents/FECD_Project/data/processed/batch_3_dataset.csv",
+        "C:/Users/11983/Documents/FECD_Project/data/processed/batch_4_dataset.csv"
+      ],
+      "output_dir": "C:/Users/11983/Documents/FECD_Project/Stage2_EndotheliumFilter"
+    }
+  },
+  "layer_labels": {
+    "0": "Epithelium",
+    "1": "Nerve",
+    "2": "Stroma",
+    "3": "Endothelium"
+  },
+  "training": {
+    "seed": 42,
+    "train_ratio": 0.7,
+    "val_ratio": 0.15,
+    "test_ratio": 0.15,
+    "image_size": 224,
+    "batch_size": 32,
+    "num_workers": 4,
+    "num_epochs": 20,
+    "learning_rate": 0.0001,
+    "weight_decay": 0.0001,
+    "endothelium_precision_target": 0.95
+  },
+  "inference": {
+    "batch_size": 128,
+    "num_workers": 8,
+    "review_high_conf_count": 200,
+    "review_other_count": 100
+  }
+}
