@@ -11,7 +11,7 @@
         "/home/schen/data/processed/batch_3_dataset.csv",
         "/home/schen/data/processed/batch_4_dataset.csv"
       ],
-      "output_dir": "/home/schen/FECD_Project/Stage2_EndotheliumFilter"
+      "output_dir": "/home/schen/yxl_work/experiments/conlayer"
     },
     "windows": {
       "raw_image_root": "C:/Users/11983/Documents/FECD_Project/data/ivcm_images_metadata_full",
