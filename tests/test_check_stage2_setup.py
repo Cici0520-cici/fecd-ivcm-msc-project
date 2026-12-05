@@ -103,11 +103,16 @@ class SetupCheckTests(unittest.TestCase):
         self.assertEqual(failures, 0)
 
     def test_invalid_path_is_reported_without_aborting(self):
-        self.rows["train"][0]["image_path"] = "invalid\x00.png"
-        self.write_split("train")
+        # Inject NUL after serialization; some csv writers reject it themselves.
+        path = self.manifests / "train_layers.csv"
+        text = path.read_text(encoding="utf-8")
+        path.write_text(text.replace("train.png", "invalid\x00.png"), encoding="utf-8")
         failures, output = self.run_split_checks()
         self.assertGreater(failures, 0)
-        self.assertIn("train: decoded 0/1 images", output)
+        # A CSV reader may reject NUL before image-path validation can run.
+        self.assertIn("[FAIL] train", output)
+        self.assertIn("[PASS] val: decoded 1/1 images", output)
+        self.assertIn("[PASS] test: decoded 1/1 images", output)
 
     def test_missing_and_truncated_images_fail(self):
         missing = self.images / "train.png"
