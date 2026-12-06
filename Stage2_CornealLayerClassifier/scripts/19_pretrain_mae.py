@@ -7,6 +7,9 @@ runs at most two small batches. Formal runs retain configured milestones.
 When pause_at_milestones is enabled, each invocation stops after the next
 milestone is safely saved. Use the original command plus --resume to continue.
 Resume restores the last completed epoch, not a partially completed epoch.
+Future review milestones may be added on resume with unchanged training settings.
+The original run_config.json is retained; resume changes are recorded in the
+checkpoint and training_history.json.
 
 PyTorch imports are delayed so --help and metadata checks work without a local
 ML installation. This script does not install packages or download weights.
@@ -15,6 +18,7 @@ ML installation. This script does not install packages or download weights.
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import hashlib
 import io
@@ -39,6 +43,11 @@ DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.example.json"
 SPLITS = ("train", "val", "test")
 MEAN = (0.485, 0.456, 0.406)
 STD = (0.229, 0.224, 0.225)
+# Reviewed predecessor: only checkpoint/review bookkeeping changes in this
+# revision; model construction, numerical training loop and LR/RNG are unchanged.
+COMPATIBLE_REVIEW_TRAINERS = {
+    "7c6af520aa3c6befbd067c80d9278b3ec047b2cd00ca8e06b458f85b44af1bc3",
+}
 
 
 def parse_args(argv=None):
@@ -57,7 +66,7 @@ def parse_args(argv=None):
     parser.add_argument("--smoke-test", action="store_true",
                         help="At most two batches; default batch size 2, workers 0, warmup 0.")
     parser.add_argument("--resume", action="store_true",
-                        help="Resume the latest completed epoch with identical settings; continue past a saved pause.")
+                        help="Resume with identical training settings; future review milestones may be added.")
     return parser.parse_args(argv)
 
 
@@ -271,7 +280,7 @@ def configure_logger(run_dir):
     return logger
 
 
-def preserve_milestone(run_dir, completed_epochs, global_step, run_spec):
+def preserve_milestone(run_dir, completed_epochs, global_step, run_spec, resume_events=()):
     """Publish an immutable encoder/training pair compatible with the classifier.
 
     The normal latest pair is authoritative. A milestone directory becomes
@@ -285,8 +294,16 @@ def preserve_milestone(run_dir, completed_epochs, global_step, run_spec):
     filenames = ("encoder.pth", "latest_checkpoint.pth")
     if target.exists() or target.is_symlink():
         marker = target / "milestone.json"
+        # Keep a pre-extension snapshot byte-for-byte intact when resuming at
+        # its boundary. Its original spec is part of the validated resume audit.
+        accepted_records = [record] + [
+            {"completed_epochs": completed_epochs, "global_step": global_step,
+             "run_spec": event["previous_run_spec"]}
+            for event in resume_events
+            if event["completed_epochs"] == completed_epochs and event["global_step"] == global_step
+        ]
         if (target.is_symlink() or not marker.is_file()
-                or json.loads(marker.read_text(encoding="utf-8")) != record
+                or json.loads(marker.read_text(encoding="utf-8")) not in accepted_records
                 or not all((target / "checkpoints" / name).is_file() for name in filenames)):
             raise FileExistsError(f"An incompatible or incomplete milestone already exists: {target}")
         return target
@@ -368,11 +385,44 @@ def git_provenance():
         return {"commit": None, "dirty": None}
 
 
+def compatible_review_extension(previous, current, completed_epochs):
+    """Allow future milestone additions, never a change to the training task.
+
+    Trainer-source changes are accepted only from the explicitly reviewed
+    predecessor above. All other spec fields, including model source, numerical
+    settings, data fingerprints, runtime and pause policy, must still match.
+    """
+    if previous.get("mode") != "pretraining" or current.get("mode") != "pretraining":
+        return False
+    if any(not isinstance(spec.get(key), dict)
+           for spec in (previous, current) for key in ("settings", "source_sha256")):
+        return False
+    before, after = copy.deepcopy(previous), copy.deepcopy(current)
+    old_settings, new_settings = before.get("settings", {}), after.get("settings", {})
+    old_milestones = old_settings.pop("milestone_epochs", None)
+    new_milestones = new_settings.pop("milestone_epochs", None)
+    if any(not isinstance(values, list) or any(type(epoch) is not int for epoch in values)
+           or len(set(values)) != len(values) for values in (old_milestones, new_milestones)):
+        return False
+    old_points, new_points = set(old_milestones), set(new_milestones)
+    total = new_settings.get("num_epochs", 0)
+    if (type(total) is not int or total <= 0 or not old_points.issubset(new_points)
+            or any(not 0 < epoch <= total for epoch in new_points)
+            or any(epoch <= completed_epochs for epoch in new_points - old_points)):
+        return False
+    old_sources, new_sources = before.get("source_sha256", {}), after.get("source_sha256", {})
+    old_trainer, new_trainer = old_sources.get("trainer"), new_sources.get("trainer")
+    if not isinstance(old_trainer, str) or not isinstance(new_trainer, str):
+        return False
+    if old_trainer != new_trainer and old_trainer not in COMPATIBLE_REVIEW_TRAINERS:
+        return False
+    old_sources["trainer"] = new_trainer
+    return before == after
+
+
 def validate_resume(checkpoint, run_spec):
     if checkpoint.get("checkpoint_type") != "conlayer_mae_training" or checkpoint.get("format_version") != 1:
         raise ValueError("Expected a native MAE training checkpoint (format_version=1).")
-    if checkpoint.get("run_spec") != run_spec:
-        raise ValueError("Resume settings, manifests, source code or runtime changed. Use the original run setup.")
     completed = checkpoint.get("completed_epochs")
     if type(completed) is not int or not 0 < completed <= run_spec["settings"]["num_epochs"]:
         raise ValueError("Invalid completed_epochs in checkpoint.")
@@ -381,6 +431,21 @@ def validate_resume(checkpoint, run_spec):
     for key in ("model_state_dict", "optimizer_state_dict", "scaler_state_dict", "rng_state", "global_step"):
         if key not in checkpoint:
             raise ValueError(f"Incomplete training checkpoint: missing {key}.")
+    previous = checkpoint.get("run_spec")
+    if (not isinstance(previous, dict)
+            or (previous != run_spec and not compatible_review_extension(previous, run_spec, completed))):
+        raise ValueError("Resume training settings, data, runtime or source changed, or review milestones were "
+                         "removed/added in the past. Keep the original training setup; only future review "
+                         "additions and a reviewed compatible trainer update are allowed.")
+    events = checkpoint.get("resume_events", [])
+    if not isinstance(events, list) or any(
+        not isinstance(event, dict) or not {"completed_epochs", "global_step", "previous_run_spec"}.issubset(event)
+        or type(event["completed_epochs"]) is not int or not 0 < event["completed_epochs"] <= completed
+        or type(event["global_step"]) is not int or event["global_step"] <= 0
+        or not isinstance(event["previous_run_spec"], dict)
+        for event in events
+    ):
+        raise ValueError("Invalid resume_events in checkpoint.")
     return completed
 
 
@@ -444,10 +509,20 @@ def main(argv=None):
     provenance = git_provenance()
     checkpoint = None
     start_epoch = 0
+    resume_events = []
     if args.resume:
         checkpoint = torch.load(run_dir / "checkpoints" / "latest_checkpoint.pth",
                                 map_location="cpu", weights_only=True)
         start_epoch = validate_resume(checkpoint, run_spec)
+        resume_events = copy.deepcopy(checkpoint.get("resume_events", []))
+        if checkpoint["run_spec"] != run_spec:
+            resume_events.append({
+                "completed_epochs": start_epoch, "global_step": checkpoint["global_step"],
+                "previous_run_spec": copy.deepcopy(checkpoint["run_spec"]),
+                "updated_run_spec": copy.deepcopy(run_spec),
+                "reason": "compatible_review_plan_update",
+                "updated_utc": datetime.now(timezone.utc).isoformat(),
+            })
 
     transform = transforms.Compose([
         transforms.Resize((settings["image_size"], settings["image_size"])),
@@ -501,6 +576,10 @@ def main(argv=None):
                 f"milestones: {settings['milestone_epochs']}")
     logger.info(f"This invocation ends after completed epoch {stage_target_epoch}/{settings['num_epochs']}; "
                 f"pause for evaluation: {stage_target_epoch < settings['num_epochs']}")
+    if args.resume and resume_events and resume_events[-1]["completed_epochs"] == start_epoch:
+        previous_points = resume_events[-1]["previous_run_spec"]["settings"]["milestone_epochs"]
+        logger.info(f"Compatible review plan: {previous_points} -> {settings['milestone_epochs']}; "
+                    "original numerical training settings and completed history retained")
 
     def save_epoch(completed_epochs):
         save_started = time.perf_counter()
@@ -508,6 +587,7 @@ def main(argv=None):
             "run_name": args.run_name, "mode": run_spec["mode"],
             "completed_epochs": completed_epochs, "global_step": global_step,
             "preprocessing": preprocessing, "provenance": provenance,
+            "resume_events": resume_events,
         }
         encoder_payload = model.encoder_checkpoint()
         encoder_payload["training_info"] = training_info
@@ -518,12 +598,13 @@ def main(argv=None):
             "global_step": global_step, "history": history, "provenance": provenance,
             "model_state_dict": model.state_dict(), "optimizer_state_dict": optimizer.state_dict(),
             "scaler_state_dict": scaler.state_dict(), "rng_state": capture_rng(generator, device),
+            "resume_events": resume_events,
         }
         # latest is authoritative if interruption occurs between the two file replacements.
         save_torch_atomic(payload, run_dir / "checkpoints" / "latest_checkpoint.pth")
         checkpoint_seconds = time.perf_counter() - save_started
         milestone_started = time.perf_counter()
-        milestone = preserve_milestone(run_dir, completed_epochs, global_step, run_spec)
+        milestone = preserve_milestone(run_dir, completed_epochs, global_step, run_spec, resume_events)
         milestone_seconds = time.perf_counter() - milestone_started
         if milestone is not None:
             logger.info(f"Milestone retained: {milestone}")
@@ -533,6 +614,7 @@ def main(argv=None):
             "mode": run_spec["mode"], "completed_epochs": completed_epochs,
             "total_epochs": settings["num_epochs"], "global_step": global_step, "history": history,
             "stage_target_epoch": stage_target_epoch,
+            "active_milestone_epochs": settings["milestone_epochs"], "resume_events": resume_events,
             "last_epoch_training_seconds": history[-1].get("training_seconds"),
             "last_checkpoint_seconds": checkpoint_seconds, "last_milestone_seconds": milestone_seconds,
             "estimated_remaining_seconds": remaining, "estimated_remaining": format_duration(remaining),

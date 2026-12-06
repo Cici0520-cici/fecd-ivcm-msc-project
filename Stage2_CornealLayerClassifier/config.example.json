@@ -67,7 +67,7 @@
     "learning_rate": 0.00001875,
     "weight_decay": 0.05,
     "warmup_epochs": 40,
-    "milestone_epochs": [100, 400],
+    "milestone_epochs": [100, 200, 400, 600],
     "pause_at_milestones": true,
     "mask_ratio": 0.75,
     "amp": true
