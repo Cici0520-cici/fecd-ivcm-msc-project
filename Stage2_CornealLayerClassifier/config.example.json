@@ -45,6 +45,18 @@
     "weight_decay": 0.0001,
     "endothelium_precision_target": 0.95
   },
+  "mae_pretraining": {
+    "seed": 42,
+    "image_size": 224,
+    "batch_size": 32,
+    "num_workers": 4,
+    "num_epochs": null,
+    "learning_rate": 0.00015,
+    "weight_decay": 0.05,
+    "warmup_epochs": 10,
+    "mask_ratio": 0.75,
+    "amp": true
+  },
   "inference": {
     "batch_size": 128,
     "num_workers": 8,

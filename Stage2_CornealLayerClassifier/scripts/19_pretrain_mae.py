@@ -1,0 +1,462 @@
+"""Single-device MAE pretraining on an existing patient-level training split.
+
+--manifest-dir and --run-name are mandatory. Validation/test CSVs are read only
+to check split separation; their images and labels are never used for training.
+Choose --epochs explicitly, or use --smoke-test for at most two small batches.
+Resume restores the last completed epoch, not a partially completed epoch.
+
+PyTorch imports are delayed so --help and metadata checks work without a local
+ML installation. This script does not install packages or download weights.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import io
+import json
+import math
+import os
+import random
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+from itertools import combinations
+from pathlib import Path, PurePosixPath, PureWindowsPath
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.example.json"
+SPLITS = ("train", "val", "test")
+MEAN = (0.485, 0.456, 0.406)
+STD = (0.229, 0.224, 0.225)
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    parser.add_argument("--profile", default=None)
+    parser.add_argument("--manifest-dir", type=Path, required=True,
+                        help="Existing directory containing train/val/test_layers.csv.")
+    parser.add_argument("--run-name", required=True, help="A new experiment directory name.")
+    parser.add_argument("--epochs", type=int, default=None, help="Explicit training budget.")
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--num-workers", type=int, default=None)
+    parser.add_argument("--warmup-epochs", type=int, default=None)
+    parser.add_argument("--device", default="cuda:0", help="One CUDA device, or cpu.")
+    parser.add_argument("--no-amp", action="store_true")
+    parser.add_argument("--smoke-test", action="store_true",
+                        help="At most two batches; default batch size 2, workers 0, warmup 0.")
+    parser.add_argument("--resume", action="store_true",
+                        help="Resume this run's latest completed epoch with identical settings.")
+    return parser.parse_args(argv)
+
+
+def load_settings(args):
+    with args.config.open(encoding="utf-8-sig") as handle:
+        config = json.load(handle)
+    profile = args.profile or config.get("active_profile", "linux")
+    if profile not in config.get("profiles", {}):
+        raise ValueError(f"Unknown profile: {profile!r}.")
+    paths = config["profiles"][profile]
+    for key in ("raw_image_root", "output_dir"):
+        if not isinstance(paths.get(key), str) or not paths[key].strip():
+            raise ValueError(f"Profile must provide {key}.")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.run_name):
+        raise ValueError("run-name must be a single name using letters, digits, _, - or .")
+    if args.smoke_test and (args.resume or args.epochs is not None):
+        raise ValueError("smoke-test cannot be combined with resume or epochs.")
+
+    settings = dict(config.get("mae_pretraining", {}))
+    for argument, key in ((args.epochs, "num_epochs"), (args.batch_size, "batch_size"),
+                          (args.num_workers, "num_workers"), (args.warmup_epochs, "warmup_epochs")):
+        if argument is not None:
+            settings[key] = argument
+    if args.smoke_test:
+        settings.update(num_epochs=1, warmup_epochs=0)
+        settings["batch_size"] = args.batch_size if args.batch_size is not None else 2
+        settings["num_workers"] = args.num_workers if args.num_workers is not None else 0
+    if settings.get("num_epochs") is None:
+        raise ValueError("Choose --epochs before training, or use --smoke-test for a short check.")
+    for key in ("seed", "image_size", "batch_size", "num_workers", "num_epochs", "warmup_epochs"):
+        value = settings.get(key)
+        minimum = 0 if key in ("seed", "num_workers", "warmup_epochs") else 1
+        if type(value) is not int or value < minimum:
+            raise ValueError(f"mae_pretraining.{key} must be an integer >= {minimum}.")
+    if settings["seed"] >= 2**32:
+        raise ValueError("seed must be less than 2**32 for NumPy seeding.")
+    if settings["image_size"] % 16 or (settings["image_size"] // 16) ** 2 < 2:
+        raise ValueError("image_size must be divisible by 16 and contain at least two patches.")
+    if settings["warmup_epochs"] >= settings["num_epochs"]:
+        raise ValueError("warmup-epochs must be smaller than epochs; use 0 for a short pilot.")
+    for key in ("learning_rate", "weight_decay", "mask_ratio"):
+        value = settings.get(key)
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"mae_pretraining.{key} must be a finite number.")
+    if settings["learning_rate"] <= 0 or settings["weight_decay"] < 0:
+        raise ValueError("learning_rate must be positive and weight_decay nonnegative.")
+    patch_count = (settings["image_size"] // 16) ** 2
+    if not 0 < settings["mask_ratio"] < 1 or not 0 < int(patch_count * (1 - settings["mask_ratio"])) < patch_count:
+        raise ValueError("mask_ratio must leave both visible and removed patches.")
+    if type(settings.get("amp")) is not bool:
+        raise ValueError("mae_pretraining.amp must be true or false.")
+    settings["amp"] = settings["amp"] and not args.no_amp
+    return config, paths, profile, settings
+
+
+def canonical_image_path(value):
+    text = value.strip().replace("\\", "/")
+    path = PurePosixPath(text)
+    if (not text or str(path) == "." or path.is_absolute()
+            or PureWindowsPath(text).drive or ".." in path.parts or "\x00" in text):
+        raise ValueError(f"Expected a relative image path within raw_image_root, got {value!r}.")
+    return str(path)
+
+
+def read_manifests(manifest_dir):
+    """Validate CSV metadata only; do not open or probe any source image."""
+    frames, summaries = {}, {}
+    for split in SPLITS:
+        path = manifest_dir / f"{split}_layers.csv"
+        # Parse the same bytes that are fingerprinted for subsequent resume checks.
+        content = path.read_bytes()
+        reader = csv.DictReader(io.StringIO(content.decode("utf-8-sig")))
+        columns = reader.fieldnames or []
+        if len(columns) != len(set(columns)):
+            raise ValueError(f"Duplicate column names in {path}.")
+        if not {"image_path", "patient_id"}.issubset(columns):
+            raise ValueError(f"{path} must contain image_path and patient_id columns.")
+        rows, seen = [], set()
+        for line_number, row in enumerate(reader, start=2):
+            patient = (row.get("patient_id") or "").strip()
+            image = canonical_image_path(row.get("image_path") or "")
+            if not patient or patient.casefold() in ("nan", "none", "null"):
+                raise ValueError(f"Empty patient_id in {path}, row {line_number}.")
+            image_key = os.path.normcase(image)
+            if image_key in seen:
+                raise ValueError(f"Duplicate image_path in {path}, row {line_number}: {image}")
+            seen.add(image_key)
+            rows.append({"image_path": image, "patient_id": patient})
+        if not rows:
+            raise ValueError(f"Empty split: {path}.")
+        frames[split] = rows
+        summaries[split] = {
+            "images": len(rows),
+            "patients": len({row["patient_id"] for row in rows}),
+            "sha256": hashlib.sha256(content).hexdigest(),
+        }
+    for left, right in combinations(SPLITS, 2):
+        for column in ("patient_id", "image_path"):
+            # Windows image paths are case-insensitive; Linux retains case.
+            normalize = os.path.normcase if column == "image_path" else str
+            overlap = {normalize(row[column]) for row in frames[left]} & {
+                normalize(row[column]) for row in frames[right]
+            }
+            if overlap:
+                raise ValueError(f"{left}/{right} overlap in {column}: {sorted(overlap)[:5]}")
+    return frames["train"], summaries
+
+
+class MAEImageDataset:
+    """Map-style Dataset; only training image paths enter this object."""
+
+    def __init__(self, rows, raw_image_root, transform):
+        self.rows = rows
+        self.raw_image_root = Path(raw_image_root).resolve()
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, index):
+        from PIL import Image
+
+        path = self.raw_image_root / self.rows[index]["image_path"]
+        try:
+            resolved = path.resolve(strict=True)
+            resolved.relative_to(self.raw_image_root)
+            with Image.open(resolved) as source:
+                image = source.convert("RGB")
+                image.load()
+        except Exception as error:
+            raise RuntimeError(f"Failed to decode training image within raw_image_root: {path}") from error
+        return self.transform(image)
+
+
+def learning_rate_at(progress, settings):
+    """Direct LR (no implicit batch-size scaling), warmup then cosine to zero."""
+    warmup, total = settings["warmup_epochs"], settings["num_epochs"]
+    base = settings["learning_rate"]
+    if warmup and progress < warmup:
+        return base * progress / warmup
+    fraction = min(1.0, max(0.0, (progress - warmup) / (total - warmup)))
+    return base * 0.5 * (1.0 + math.cos(math.pi * fraction))
+
+
+def validate_run_directory(run_dir, resume):
+    if resume:
+        if run_dir.is_symlink() or not (run_dir / "checkpoints" / "latest_checkpoint.pth").is_file():
+            raise ValueError("resume requires this run's existing latest_checkpoint.pth.")
+    elif run_dir.exists() or run_dir.is_symlink():
+        raise FileExistsError(f"Run already exists: {run_dir}. Choose a new name or explicitly resume.")
+
+
+def write_json_atomic(data, path):
+    temporary = path.with_name(path.name + ".tmp")
+    with temporary.open("w", encoding="utf-8") as handle:
+        json.dump(data, handle, indent=2, allow_nan=False)
+        handle.write("\n")
+    os.replace(temporary, path)
+
+
+def save_torch_atomic(payload, path):
+    import torch
+
+    temporary = path.with_name(path.name + ".tmp")
+    torch.save(payload, temporary)
+    os.replace(temporary, path)
+
+
+def seed_worker(worker_id):
+    import numpy as np
+    import torch
+
+    worker_seed = torch.initial_seed() % 2**32
+    np.random.seed(worker_seed)
+    random.seed(worker_seed)
+
+
+def capture_rng(generator, device):
+    import numpy as np
+    import torch
+
+    numpy_state = np.random.get_state()
+    # Basic Python types / tensors remain loadable with weights_only=True.
+    return {
+        "python": random.getstate(),
+        "numpy": [numpy_state[0], numpy_state[1].tolist(), int(numpy_state[2]),
+                  int(numpy_state[3]), float(numpy_state[4])],
+        "torch": torch.get_rng_state(),
+        "loader": generator.get_state(),
+        "cuda": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+    }
+
+
+def restore_rng(state, generator, device):
+    import numpy as np
+    import torch
+
+    random.setstate(state["python"])
+    numpy_state = state["numpy"]
+    np.random.set_state((numpy_state[0], np.asarray(numpy_state[1], dtype=np.uint32),
+                         numpy_state[2], numpy_state[3], numpy_state[4]))
+    torch.set_rng_state(state["torch"])
+    generator.set_state(state["loader"])
+    if device.type == "cuda":
+        torch.cuda.set_rng_state(state["cuda"], device)
+
+
+def git_provenance():
+    try:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=PROJECT_ROOT, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        status = subprocess.check_output(
+            ["git", "status", "--porcelain"], cwd=PROJECT_ROOT, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        return {"commit": commit, "dirty": bool(status)}
+    except (OSError, subprocess.CalledProcessError):
+        return {"commit": None, "dirty": None}
+
+
+def validate_resume(checkpoint, run_spec):
+    if checkpoint.get("checkpoint_type") != "conlayer_mae_training" or checkpoint.get("format_version") != 1:
+        raise ValueError("Expected a native MAE training checkpoint (format_version=1).")
+    if checkpoint.get("run_spec") != run_spec:
+        raise ValueError("Resume settings, manifests, source code or runtime changed. Use the original run setup.")
+    completed = checkpoint.get("completed_epochs")
+    if type(completed) is not int or not 0 < completed <= run_spec["settings"]["num_epochs"]:
+        raise ValueError("Invalid completed_epochs in checkpoint.")
+    if len(checkpoint.get("history", [])) != completed:
+        raise ValueError("Checkpoint history does not match completed_epochs.")
+    for key in ("model_state_dict", "optimizer_state_dict", "scaler_state_dict", "rng_state", "global_step"):
+        if key not in checkpoint:
+            raise ValueError(f"Incomplete training checkpoint: missing {key}.")
+    return completed
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    config, paths, profile, settings = load_settings(args)
+    manifest_dir = args.manifest_dir.expanduser().resolve()
+    train_rows, manifest_summary = read_manifests(manifest_dir)
+    raw_root = Path(paths["raw_image_root"]).expanduser().resolve()
+    run_dir = Path(paths["output_dir"]).expanduser().resolve() / "pretraining" / args.run_name
+    validate_run_directory(run_dir, args.resume)
+    if not raw_root.is_dir():
+        raise ValueError(f"raw_image_root does not exist: {raw_root}")
+
+    import numpy as np
+    import torch
+    import torchvision
+    from torch.utils.data import DataLoader
+    from torchvision import transforms
+
+    # Numbered entry points live in scripts; reusable model code lives in Stage2.
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from conlayer_models import build_mae
+
+    device = torch.device(args.device)
+    if device.type not in ("cuda", "cpu"):
+        raise ValueError("This entry supports one CUDA device or cpu.")
+    if device.type == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA is unavailable. Check the Jackpot environment or explicitly choose --device cpu.")
+        device = torch.device("cuda", device.index if device.index is not None else 0)
+        if device.index >= torch.cuda.device_count():
+            raise ValueError(f"CUDA device is unavailable: {device}")
+    settings["amp"] = settings["amp"] and device.type == "cuda"
+    random.seed(settings["seed"])
+    np.random.seed(settings["seed"])
+    torch.manual_seed(settings["seed"])
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(settings["seed"])
+    generator = torch.Generator().manual_seed(settings["seed"])
+
+    preprocessing = {
+        "mode": "RGB", "image_size": settings["image_size"],
+        "resize": "bilinear", "horizontal_flip_probability": 0.5,
+        "vertical_flip_probability": 0.5, "rotation_degrees": 10,
+        "mean": list(MEAN), "std": list(STD),
+    }
+    run_spec = {
+        "run_name": args.run_name, "mode": "smoke" if args.smoke_test else "pretraining",
+        "profile": profile, "raw_image_root": str(raw_root), "manifest_dir": str(manifest_dir),
+        "settings": settings, "manifests": manifest_summary, "preprocessing": preprocessing,
+        "optimizer": {"name": "AdamW", "betas": [0.9, 0.95], "lr_scaling": "none",
+                      "weight_decay_excludes": "bias_and_1d_parameters"},
+        "schedule": "per_batch_linear_warmup_then_cosine", "device": str(device),
+        "versions": {"torch": str(torch.__version__), "torchvision": str(torchvision.__version__)},
+        "source_sha256": {
+            "trainer": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            "models": hashlib.sha256((PROJECT_ROOT / "conlayer_models.py").read_bytes()).hexdigest(),
+        },
+    }
+    provenance = git_provenance()
+    checkpoint = None
+    start_epoch = 0
+    if args.resume:
+        checkpoint = torch.load(run_dir / "checkpoints" / "latest_checkpoint.pth",
+                                map_location="cpu", weights_only=True)
+        start_epoch = validate_resume(checkpoint, run_spec)
+
+    transform = transforms.Compose([
+        transforms.Resize((settings["image_size"], settings["image_size"])),
+        transforms.RandomHorizontalFlip(), transforms.RandomVerticalFlip(),
+        transforms.RandomRotation(degrees=10), transforms.ToTensor(),
+        transforms.Normalize(MEAN, STD),
+    ])
+    selected_rows = train_rows[:2 * settings["batch_size"]] if args.smoke_test else train_rows
+    dataset = MAEImageDataset(selected_rows, raw_root, transform)
+    dataloader = DataLoader(
+        dataset, batch_size=settings["batch_size"], shuffle=True,
+        num_workers=settings["num_workers"], pin_memory=device.type == "cuda",
+        drop_last=False, worker_init_fn=seed_worker, generator=generator, persistent_workers=False,
+    )
+    model = build_mae(image_size=settings["image_size"], mask_ratio=settings["mask_ratio"]).to(device)
+    decay, no_decay = [], []
+    for name, parameter in model.named_parameters():
+        if parameter.requires_grad:
+            (no_decay if parameter.ndim == 1 or name.endswith(".bias") else decay).append(parameter)
+    optimizer = torch.optim.AdamW(
+        [{"params": decay, "weight_decay": settings["weight_decay"]},
+         {"params": no_decay, "weight_decay": 0.0}],
+        lr=settings["learning_rate"], betas=(0.9, 0.95),
+    )
+    scaler = torch.amp.GradScaler("cuda", enabled=settings["amp"])
+    global_step, history = 0, []
+    if checkpoint is not None:
+        model.load_state_dict(checkpoint["model_state_dict"], strict=True)
+        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        scaler.load_state_dict(checkpoint["scaler_state_dict"])
+        global_step, history = checkpoint["global_step"], checkpoint["history"]
+        restore_rng(checkpoint["rng_state"], generator, device)
+        del checkpoint
+
+    if not args.resume:
+        # Atomic directory creation prevents accidentally starting over an existing run.
+        run_dir.mkdir(parents=True, exist_ok=False)
+        (run_dir / "checkpoints").mkdir()
+        (run_dir / "reports").mkdir()
+        write_json_atomic({"run_spec": run_spec, "provenance": provenance,
+                           "config": config}, run_dir / "reports" / "run_config.json")
+
+    print(f"Mode: {run_spec['mode']}; device: {device}; AMP: {settings['amp']}", flush=True)
+    print(f"Manifest counts (images/patients): {manifest_summary}", flush=True)
+    print(f"Training images in this run: {len(dataset)}; labels ignored", flush=True)
+    print(f"Output: {run_dir}; completed epochs: {start_epoch}", flush=True)
+    print(f"Direct learning rate: {settings['learning_rate']}; no batch-size scaling", flush=True)
+
+    def save_epoch(completed_epochs):
+        training_info = {
+            "run_name": args.run_name, "mode": run_spec["mode"],
+            "completed_epochs": completed_epochs, "global_step": global_step,
+            "preprocessing": preprocessing, "provenance": provenance,
+        }
+        encoder_payload = model.encoder_checkpoint()
+        encoder_payload["training_info"] = training_info
+        save_torch_atomic(encoder_payload, run_dir / "checkpoints" / "encoder.pth")
+        payload = {
+            "checkpoint_type": "conlayer_mae_training", "format_version": 1,
+            "run_spec": run_spec, "completed_epochs": completed_epochs,
+            "global_step": global_step, "history": history, "provenance": provenance,
+            "model_state_dict": model.state_dict(), "optimizer_state_dict": optimizer.state_dict(),
+            "scaler_state_dict": scaler.state_dict(), "rng_state": capture_rng(generator, device),
+        }
+        # latest is authoritative if interruption occurs between the two file replacements.
+        save_torch_atomic(payload, run_dir / "checkpoints" / "latest_checkpoint.pth")
+        write_json_atomic({"mode": run_spec["mode"], "completed_epochs": completed_epochs,
+                           "global_step": global_step, "history": history,
+                           "updated_utc": datetime.now(timezone.utc).isoformat()},
+                          run_dir / "reports" / "training_history.json")
+
+    for epoch in range(start_epoch, settings["num_epochs"]):
+        model.train()
+        loss_sum, image_count = 0.0, 0
+        for batch_index, images in enumerate(dataloader):
+            lr = learning_rate_at(epoch + batch_index / len(dataloader), settings)
+            for group in optimizer.param_groups:
+                group["lr"] = lr
+            images = images.to(device, non_blocking=device.type == "cuda")
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(device_type=device.type, enabled=settings["amp"]):
+                output = model(images)
+                loss = output.loss
+            if not torch.isfinite(loss).item():
+                raise RuntimeError(f"Non-finite loss at epoch {epoch + 1}, batch {batch_index + 1}.")
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+            batch_size = images.shape[0]
+            loss_sum += loss.detach().item() * batch_size
+            image_count += batch_size
+            global_step += 1
+            if batch_index == 0 or (batch_index + 1) % 20 == 0:
+                print(f"Epoch {epoch + 1}/{settings['num_epochs']} batch {batch_index + 1}/{len(dataloader)} "
+                      f"loss={loss.item():.6f} lr={lr:.8g}", flush=True)
+        history.append({"epoch": epoch + 1, "mode": run_spec["mode"], "images": image_count,
+                        "batches": len(dataloader), "mean_loss": loss_sum / image_count,
+                        "last_learning_rate": lr})
+        save_epoch(epoch + 1)
+        print(f"Saved completed epoch {epoch + 1}; mean loss={loss_sum / image_count:.6f}", flush=True)
+
+    if start_epoch == settings["num_epochs"]:
+        # Repair an encoder/report export interrupted after an already-complete checkpoint.
+        save_epoch(start_epoch)
+    print(f"Finished {run_spec['mode']} run. Encoder: {run_dir / 'checkpoints' / 'encoder.pth'}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
