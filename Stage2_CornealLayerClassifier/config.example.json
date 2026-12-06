@@ -45,6 +45,19 @@
     "weight_decay": 0.0001,
     "endothelium_precision_target": 0.95
   },
+  "model": {
+    "architecture": "resnet18",
+    "initialization": "imagenet",
+    "mae_checkpoint": null
+  },
+  "vit_finetuning": {
+    "batch_size": 32,
+    "num_epochs": null,
+    "learning_rate": 0.0001,
+    "weight_decay": 0.05,
+    "warmup_epochs": 5,
+    "amp": true
+  },
   "mae_pretraining": {
     "seed": 42,
     "image_size": 224,
