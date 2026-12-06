@@ -2,7 +2,8 @@
 
 --manifest-dir and --run-name are mandatory. Validation/test CSVs are read only
 to check split separation; their images and labels are never used for training.
-Choose --epochs explicitly, or use --smoke-test for at most two small batches.
+The configured epoch budget can be overridden with --epochs; --smoke-test
+runs at most two small batches. Formal runs retain configured milestones.
 Resume restores the last completed epoch, not a partially completed epoch.
 
 PyTorch imports are delayed so --help and metadata checks work without a local
@@ -16,12 +17,16 @@ import csv
 import hashlib
 import io
 import json
+import logging
 import math
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from datetime import datetime, timezone
 from itertools import combinations
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -75,7 +80,7 @@ def load_settings(args):
         if argument is not None:
             settings[key] = argument
     if args.smoke_test:
-        settings.update(num_epochs=1, warmup_epochs=0)
+        settings.update(num_epochs=1, warmup_epochs=0, milestone_epochs=[])
         settings["batch_size"] = args.batch_size if args.batch_size is not None else 2
         settings["num_workers"] = args.num_workers if args.num_workers is not None else 0
     if settings.get("num_epochs") is None:
@@ -91,6 +96,12 @@ def load_settings(args):
         raise ValueError("image_size must be divisible by 16 and contain at least two patches.")
     if settings["warmup_epochs"] >= settings["num_epochs"]:
         raise ValueError("warmup-epochs must be smaller than epochs; use 0 for a short pilot.")
+    milestones = settings.get("milestone_epochs", [])
+    if not isinstance(milestones, list) or any(
+        type(epoch) is not int or not 0 < epoch <= settings["num_epochs"] for epoch in milestones
+    ) or len(set(milestones)) != len(milestones):
+        raise ValueError("milestone_epochs must be a list of unique positive epochs within the training budget.")
+    settings["milestone_epochs"] = sorted(milestones)
     for key in ("learning_rate", "weight_decay", "mask_ratio"):
         value = settings.get(key)
         if type(value) not in (int, float) or not math.isfinite(value):
@@ -217,6 +228,67 @@ def save_torch_atomic(payload, path):
     temporary = path.with_name(path.name + ".tmp")
     torch.save(payload, temporary)
     os.replace(temporary, path)
+
+
+def configure_logger(run_dir):
+    logger = logging.getLogger("conlayer.mae_pretraining")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    for handler in list(logger.handlers):
+        logger.removeHandler(handler)
+        handler.close()
+    formatter = logging.Formatter("%(asctime)s UTC | %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    formatter.converter = time.gmtime
+    for handler in (logging.StreamHandler(sys.stdout),
+                    logging.FileHandler(run_dir / "reports" / "train.log", mode="a", encoding="utf-8")):
+        handler.setFormatter(formatter)
+        logger.addHandler(handler)
+    return logger
+
+
+def preserve_milestone(run_dir, completed_epochs, global_step, run_spec):
+    """Publish an immutable encoder/training pair compatible with the classifier.
+
+    The normal latest pair is authoritative. A milestone directory becomes
+    visible under its final name only after both file copies have completed.
+    Interrupted hidden staging directories are preserved rather than deleted.
+    """
+    if run_spec["mode"] != "pretraining" or completed_epochs not in run_spec["settings"]["milestone_epochs"]:
+        return None
+    target = run_dir / "milestones" / f"epoch_{completed_epochs:04d}"
+    record = {"completed_epochs": completed_epochs, "global_step": global_step, "run_spec": run_spec}
+    filenames = ("encoder.pth", "latest_checkpoint.pth")
+    if target.exists() or target.is_symlink():
+        marker = target / "milestone.json"
+        if (target.is_symlink() or not marker.is_file()
+                or json.loads(marker.read_text(encoding="utf-8")) != record
+                or not all((target / "checkpoints" / name).is_file() for name in filenames)):
+            raise FileExistsError(f"An incompatible or incomplete milestone already exists: {target}")
+        return target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".epoch_{completed_epochs:04d}_", dir=target.parent))
+    (staging / "checkpoints").mkdir()
+    for name in filenames:
+        shutil.copyfile(run_dir / "checkpoints" / name, staging / "checkpoints" / name)
+    write_json_atomic(record, staging / "milestone.json")
+    os.rename(staging, target)
+    return target
+
+
+def estimate_remaining_seconds(history, total_epochs, checkpoint_seconds):
+    # Discard the first epoch's startup cost once more measurements exist.
+    recent = history[1:] if len(history) > 1 else history
+    seconds = [row["training_seconds"] for row in recent[-5:] if "training_seconds" in row]
+    if not seconds:
+        return None
+    return max(0, total_epochs - len(history)) * (sum(seconds) / len(seconds) + checkpoint_seconds)
+
+
+def format_duration(seconds):
+    if seconds is None:
+        return "not yet measured"
+    seconds = max(0, int(seconds))
+    return f"{seconds // 3600}h {(seconds % 3600) // 60}m {seconds % 60}s"
 
 
 def seed_worker(worker_id):
@@ -393,13 +465,17 @@ def main(argv=None):
         write_json_atomic({"run_spec": run_spec, "provenance": provenance,
                            "config": config}, run_dir / "reports" / "run_config.json")
 
-    print(f"Mode: {run_spec['mode']}; device: {device}; AMP: {settings['amp']}", flush=True)
-    print(f"Manifest counts (images/patients): {manifest_summary}", flush=True)
-    print(f"Training images in this run: {len(dataset)}; labels ignored", flush=True)
-    print(f"Output: {run_dir}; completed epochs: {start_epoch}", flush=True)
-    print(f"Direct learning rate: {settings['learning_rate']}; no batch-size scaling", flush=True)
+    logger = configure_logger(run_dir)
+    logger.info(f"Mode: {run_spec['mode']}; device: {device}; AMP: {settings['amp']}")
+    logger.info(f"Manifest counts (images/patients): {manifest_summary}")
+    logger.info(f"Training images in this run: {len(dataset)}; labels ignored")
+    logger.info(f"Output: {run_dir}; completed epochs: {start_epoch}")
+    logger.info(f"Direct learning rate: {settings['learning_rate']}; no batch-size scaling")
+    logger.info(f"Epoch budget: {settings['num_epochs']}; batch size: {settings['batch_size']}; "
+                f"milestones: {settings['milestone_epochs']}")
 
     def save_epoch(completed_epochs):
+        save_started = time.perf_counter()
         training_info = {
             "run_name": args.run_name, "mode": run_spec["mode"],
             "completed_epochs": completed_epochs, "global_step": global_step,
@@ -417,12 +493,33 @@ def main(argv=None):
         }
         # latest is authoritative if interruption occurs between the two file replacements.
         save_torch_atomic(payload, run_dir / "checkpoints" / "latest_checkpoint.pth")
-        write_json_atomic({"mode": run_spec["mode"], "completed_epochs": completed_epochs,
-                           "global_step": global_step, "history": history,
-                           "updated_utc": datetime.now(timezone.utc).isoformat()},
-                          run_dir / "reports" / "training_history.json")
+        checkpoint_seconds = time.perf_counter() - save_started
+        milestone_started = time.perf_counter()
+        milestone = preserve_milestone(run_dir, completed_epochs, global_step, run_spec)
+        milestone_seconds = time.perf_counter() - milestone_started
+        if milestone is not None:
+            logger.info(f"Milestone retained: {milestone}")
+        remaining = estimate_remaining_seconds(history, settings["num_epochs"], checkpoint_seconds)
+        progress = {
+            "mode": run_spec["mode"], "completed_epochs": completed_epochs,
+            "total_epochs": settings["num_epochs"], "global_step": global_step, "history": history,
+            "last_epoch_training_seconds": history[-1].get("training_seconds"),
+            "last_checkpoint_seconds": checkpoint_seconds, "last_milestone_seconds": milestone_seconds,
+            "estimated_remaining_seconds": remaining, "estimated_remaining": format_duration(remaining),
+            "checkpoint_status": "training_complete" if completed_epochs == settings["num_epochs"] else "checkpoint_saved",
+            "updated_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        write_json_atomic(progress, run_dir / "reports" / "training_history.json")
+        return progress
+
+    if args.resume:
+        # Restore the exported encoder and any missing milestone from authoritative
+        # latest state, including a crash between last epoch's file replacements.
+        save_epoch(start_epoch)
+        logger.info(f"Restored completed epoch {start_epoch}; continuing from its saved state")
 
     for epoch in range(start_epoch, settings["num_epochs"]):
+        epoch_started = time.perf_counter()
         model.train()
         loss_sum, image_count = 0.0, 0
         for batch_index, images in enumerate(dataloader):
@@ -444,19 +541,26 @@ def main(argv=None):
             image_count += batch_size
             global_step += 1
             if batch_index == 0 or (batch_index + 1) % 20 == 0:
-                print(f"Epoch {epoch + 1}/{settings['num_epochs']} batch {batch_index + 1}/{len(dataloader)} "
-                      f"loss={loss.item():.6f} lr={lr:.8g}", flush=True)
+                logger.info(f"Epoch {epoch + 1}/{settings['num_epochs']} batch {batch_index + 1}/{len(dataloader)} "
+                            f"loss={loss.item():.6f} lr={lr:.8g}")
         history.append({"epoch": epoch + 1, "mode": run_spec["mode"], "images": image_count,
                         "batches": len(dataloader), "mean_loss": loss_sum / image_count,
-                        "last_learning_rate": lr})
-        save_epoch(epoch + 1)
-        print(f"Saved completed epoch {epoch + 1}; mean loss={loss_sum / image_count:.6f}", flush=True)
+                        "last_learning_rate": lr, "training_seconds": time.perf_counter() - epoch_started})
+        progress = save_epoch(epoch + 1)
+        logger.info(f"Saved completed epoch {epoch + 1}; mean loss={loss_sum / image_count:.6f}; "
+                    f"epoch incl. save={format_duration(time.perf_counter() - epoch_started)}; "
+                    f"estimated remaining={progress['estimated_remaining']}")
 
-    if start_epoch == settings["num_epochs"]:
-        # Repair an encoder/report export interrupted after an already-complete checkpoint.
-        save_epoch(start_epoch)
-    print(f"Finished {run_spec['mode']} run. Encoder: {run_dir / 'checkpoints' / 'encoder.pth'}", flush=True)
+    logger.info(f"Finished {run_spec['mode']} run. Encoder: {run_dir / 'checkpoints' / 'encoder.pth'}")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        logging.getLogger("conlayer.mae_pretraining").warning(
+            "Interrupted. Resume, if needed, from the latest completed epoch with the original settings.")
+        raise
+    except Exception:
+        logging.getLogger("conlayer.mae_pretraining").exception("MAE pretraining failed")
+        raise
