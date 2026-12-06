@@ -68,6 +68,7 @@
     "weight_decay": 0.05,
     "warmup_epochs": 40,
     "milestone_epochs": [100, 400],
+    "pause_at_milestones": true,
     "mask_ratio": 0.75,
     "amp": true
   },

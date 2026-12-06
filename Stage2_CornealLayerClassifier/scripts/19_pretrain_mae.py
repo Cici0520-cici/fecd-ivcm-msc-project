@@ -4,6 +4,8 @@
 to check split separation; their images and labels are never used for training.
 The configured epoch budget can be overridden with --epochs; --smoke-test
 runs at most two small batches. Formal runs retain configured milestones.
+When pause_at_milestones is enabled, each invocation stops after the next
+milestone is safely saved. Use the original command plus --resume to continue.
 Resume restores the last completed epoch, not a partially completed epoch.
 
 PyTorch imports are delayed so --help and metadata checks work without a local
@@ -55,7 +57,7 @@ def parse_args(argv=None):
     parser.add_argument("--smoke-test", action="store_true",
                         help="At most two batches; default batch size 2, workers 0, warmup 0.")
     parser.add_argument("--resume", action="store_true",
-                        help="Resume this run's latest completed epoch with identical settings.")
+                        help="Resume the latest completed epoch with identical settings; continue past a saved pause.")
     return parser.parse_args(argv)
 
 
@@ -80,7 +82,7 @@ def load_settings(args):
         if argument is not None:
             settings[key] = argument
     if args.smoke_test:
-        settings.update(num_epochs=1, warmup_epochs=0, milestone_epochs=[])
+        settings.update(num_epochs=1, warmup_epochs=0, milestone_epochs=[], pause_at_milestones=False)
         settings["batch_size"] = args.batch_size if args.batch_size is not None else 2
         settings["num_workers"] = args.num_workers if args.num_workers is not None else 0
     if settings.get("num_epochs") is None:
@@ -102,6 +104,9 @@ def load_settings(args):
     ) or len(set(milestones)) != len(milestones):
         raise ValueError("milestone_epochs must be a list of unique positive epochs within the training budget.")
     settings["milestone_epochs"] = sorted(milestones)
+    settings.setdefault("pause_at_milestones", False)
+    if type(settings["pause_at_milestones"]) is not bool:
+        raise ValueError("mae_pretraining.pause_at_milestones must be true or false.")
     for key in ("learning_rate", "weight_decay", "mask_ratio"):
         value = settings.get(key)
         if type(value) not in (int, float) or not math.isfinite(value):
@@ -204,6 +209,26 @@ def learning_rate_at(progress, settings):
         return base * progress / warmup
     fraction = min(1.0, max(0.0, (progress - warmup) / (total - warmup)))
     return base * 0.5 * (1.0 + math.cos(math.pi * fraction))
+
+
+def stage_end_epoch(start_epoch, settings, mode):
+    """Choose the next review point without changing the full LR schedule.
+
+    A resume explicitly continues past milestones already completed, including
+    one whose checkpoint was written just before an interrupted pause.
+    """
+    total = settings["num_epochs"]
+    if mode == "pretraining" and settings["pause_at_milestones"]:
+        return next((epoch for epoch in settings["milestone_epochs"] if start_epoch < epoch < total), total)
+    return total
+
+
+def checkpoint_status(completed_epochs, total_epochs, stage_target_epoch):
+    if completed_epochs == total_epochs:
+        return "training_complete"
+    if completed_epochs == stage_target_epoch:
+        return "paused_for_evaluation"
+    return "checkpoint_saved"
 
 
 def validate_run_directory(run_dir, resume):
@@ -466,6 +491,7 @@ def main(argv=None):
                            "config": config}, run_dir / "reports" / "run_config.json")
 
     logger = configure_logger(run_dir)
+    stage_target_epoch = stage_end_epoch(start_epoch, settings, run_spec["mode"])
     logger.info(f"Mode: {run_spec['mode']}; device: {device}; AMP: {settings['amp']}")
     logger.info(f"Manifest counts (images/patients): {manifest_summary}")
     logger.info(f"Training images in this run: {len(dataset)}; labels ignored")
@@ -473,6 +499,8 @@ def main(argv=None):
     logger.info(f"Direct learning rate: {settings['learning_rate']}; no batch-size scaling")
     logger.info(f"Epoch budget: {settings['num_epochs']}; batch size: {settings['batch_size']}; "
                 f"milestones: {settings['milestone_epochs']}")
+    logger.info(f"This invocation ends after completed epoch {stage_target_epoch}/{settings['num_epochs']}; "
+                f"pause for evaluation: {stage_target_epoch < settings['num_epochs']}")
 
     def save_epoch(completed_epochs):
         save_started = time.perf_counter()
@@ -500,13 +528,17 @@ def main(argv=None):
         if milestone is not None:
             logger.info(f"Milestone retained: {milestone}")
         remaining = estimate_remaining_seconds(history, settings["num_epochs"], checkpoint_seconds)
+        stage_remaining = estimate_remaining_seconds(history, stage_target_epoch, checkpoint_seconds)
         progress = {
             "mode": run_spec["mode"], "completed_epochs": completed_epochs,
             "total_epochs": settings["num_epochs"], "global_step": global_step, "history": history,
+            "stage_target_epoch": stage_target_epoch,
             "last_epoch_training_seconds": history[-1].get("training_seconds"),
             "last_checkpoint_seconds": checkpoint_seconds, "last_milestone_seconds": milestone_seconds,
             "estimated_remaining_seconds": remaining, "estimated_remaining": format_duration(remaining),
-            "checkpoint_status": "training_complete" if completed_epochs == settings["num_epochs"] else "checkpoint_saved",
+            "estimated_seconds_to_stage_end": stage_remaining,
+            "estimated_time_to_stage_end": format_duration(stage_remaining),
+            "checkpoint_status": checkpoint_status(completed_epochs, settings["num_epochs"], stage_target_epoch),
             "updated_utc": datetime.now(timezone.utc).isoformat(),
         }
         write_json_atomic(progress, run_dir / "reports" / "training_history.json")
@@ -518,7 +550,7 @@ def main(argv=None):
         save_epoch(start_epoch)
         logger.info(f"Restored completed epoch {start_epoch}; continuing from its saved state")
 
-    for epoch in range(start_epoch, settings["num_epochs"]):
+    for epoch in range(start_epoch, stage_target_epoch):
         epoch_started = time.perf_counter()
         model.train()
         loss_sum, image_count = 0.0, 0
@@ -549,8 +581,14 @@ def main(argv=None):
         progress = save_epoch(epoch + 1)
         logger.info(f"Saved completed epoch {epoch + 1}; mean loss={loss_sum / image_count:.6f}; "
                     f"epoch incl. save={format_duration(time.perf_counter() - epoch_started)}; "
-                    f"estimated remaining={progress['estimated_remaining']}")
+                    f"estimated to stage end={progress['estimated_time_to_stage_end']}; "
+                    f"estimated to full budget={progress['estimated_remaining']}")
 
+    if stage_target_epoch < settings["num_epochs"]:
+        logger.info(f"Paused for evaluation after completed epoch {stage_target_epoch}/{settings['num_epochs']}. "
+                    "Checkpoints and milestone are saved; the training process is exiting normally. "
+                    "After evaluation, use the original command plus --resume to continue.")
+        return
     logger.info(f"Finished {run_spec['mode']} run. Encoder: {run_dir / 'checkpoints' / 'encoder.pth'}")
 
 
