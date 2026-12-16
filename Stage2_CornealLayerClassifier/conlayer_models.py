@@ -5,8 +5,8 @@ Image decoding and consistent input normalization belong to the data pipeline.
 Importing this module does not start training or download weights. ImageNet
 weights are requested only by explicitly passing initialization="imagenet".
 
-The MAE uses masked pixel MSE with within-patch target normalization, rather
-than SelfMedMAE's Fourier loss. Its encoder and decoder use fixed 2D sin/cos
+The MAE uses masked pixel MSE with within-patch target normalization. Its
+encoder and decoder use fixed 2D sin/cos
 positions during pretraining. The classifier uses CLS pooling and learns its
 position embeddings during supervised fine-tuning. These are explicit design
 choices for the ConLayer adaptation, not a complete reproduction of that repo.
