@@ -56,8 +56,6 @@ def main():
     unexpected = sorted(set(df["true_layer"]) - set(class_names))
     if unexpected:
         raise ValueError(f"External labels absent from checkpoint: {unexpected}")
-    if skipped:
-        raise ValueError(f"Unlabeled images found ({len(skipped)}); first: {skipped[0]}")
     records = df.to_dict("records")
     if not records or set(r["device"].upper() for r in records) - {"HRT2", "HRT3"}:
         raise ValueError("Expected a dataset root containing HRT2/ and HRT3/ directories")
@@ -99,16 +97,20 @@ def main():
         groups[row["device"].upper()].append(row)
     results = {"checkpoint": str(checkpoint_path), "dataset_dir": str(dataset_dir),
                "class_order": class_names, "skipped_summary_images": len(skipped_summary),
+               "skipped_unmapped_images": len(skipped),
                "overall": metrics(predictions),
                "by_device": {name: metrics(rows) for name, rows in sorted(groups.items())}}
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "summary.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
+    (output_dir / "skipped_unmapped_images.txt").write_text("\n".join(skipped), encoding="utf-8")
+    (output_dir / "skipped_summary_images.txt").write_text("\n".join(skipped_summary), encoding="utf-8")
     with (output_dir / "predictions.csv").open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(predictions[0]))
         writer.writeheader()
         writer.writerows(predictions)
     for name, item in [("overall", results["overall"]), *results["by_device"].items()]:
         print(f"{name}: n={item['images']} accuracy={item['accuracy']:.4%} macro_f1={item['macro_f1']:.4%}")
+    print(f"Skipped images outside the four classes: {len(skipped)}; under summary folders: {len(skipped_summary)}")
     print(f"Results: {output_dir / 'summary.json'}")
 
 
