@@ -400,3 +400,50 @@ def load_mae_encoder(classifier: nn.Module, checkpoint: Mapping) -> Dict[str, An
         "missing_keys": [],
         "unexpected_keys": [],
     }
+
+
+def load_imagenet_mae_encoder(classifier: nn.Module, checkpoint: Mapping) -> Dict[str, Any]:
+    """Load the official facebookresearch/mae ViT-Base pretraining encoder.
+
+    Every source tensor must map to exactly one native encoder tensor. Validate
+    the complete mapping before changing the classifier; its head is untouched.
+    """
+    if not isinstance(classifier, ViTClassifier) or classifier.encoder.image_size != 224:
+        raise ValueError("ImageNet MAE requires a 224-pixel ViT-B/16 classifier.")
+    if not isinstance(checkpoint, Mapping) or set(checkpoint) != {"model"}:
+        raise ValueError("Expected the official pretraining checkpoint with a single 'model' entry.")
+    source = checkpoint["model"]
+    if not isinstance(source, Mapping):
+        raise ValueError("The checkpoint 'model' entry must be a parameter mapping.")
+    mapping = {"cls_token": "class_token", "pos_embed": "encoder.pos_embedding",
+               "patch_embed.proj.weight": "conv_proj.weight",
+               "patch_embed.proj.bias": "conv_proj.bias",
+               "norm.weight": "encoder.ln.weight", "norm.bias": "encoder.ln.bias"}
+    suffixes = {
+        "norm1.weight": "ln_1.weight", "norm1.bias": "ln_1.bias",
+        "attn.qkv.weight": "self_attention.in_proj_weight",
+        "attn.qkv.bias": "self_attention.in_proj_bias",
+        "attn.proj.weight": "self_attention.out_proj.weight",
+        "attn.proj.bias": "self_attention.out_proj.bias",
+        "norm2.weight": "ln_2.weight", "norm2.bias": "ln_2.bias",
+        "mlp.fc1.weight": "mlp.0.weight", "mlp.fc1.bias": "mlp.0.bias",
+        "mlp.fc2.weight": "mlp.3.weight", "mlp.fc2.bias": "mlp.3.bias",
+    }
+    for layer in range(12):
+        for upstream, native in suffixes.items():
+            mapping[f"blocks.{layer}.{upstream}"] = f"encoder.layers.encoder_layer_{layer}.{native}"
+    expected = classifier.encoder.state_dict()
+    if set(source) != set(mapping) or set(mapping.values()) != set(expected):
+        raise ValueError(f"Encoder key mismatch: source missing={sorted(set(mapping)-set(source))}, "
+                         f"source extra={sorted(set(source)-set(mapping))}, "
+                         f"target missing={sorted(set(expected)-set(mapping.values()))}.")
+    converted = {}
+    for source_name, target_name in mapping.items():
+        value = source[source_name]
+        if not isinstance(value, torch.Tensor) or value.shape != expected[target_name].shape:
+            raise ValueError(f"Shape mismatch: {source_name} -> {target_name}.")
+        if not torch.isfinite(value).all().item():
+            raise ValueError(f"Non-finite source tensor: {source_name}.")
+        converted[target_name] = value
+    classifier.encoder.load_state_dict(converted, strict=True)
+    return {"loaded_parameter_keys": len(converted), "missing_keys": [], "unexpected_keys": []}

@@ -197,8 +197,9 @@ def parse_args(argv=None):
                         help="Existing patient-level manifests; relative paths resolve under output_dir.")
     parser.add_argument("--run-name", required=True, help="A new experiment name; existing runs are protected.")
     parser.add_argument("--architecture", choices=("resnet18", "vit_b_16"), default=None)
-    parser.add_argument("--initialization", choices=("random", "imagenet", "mae"), default=None)
+    parser.add_argument("--initialization", choices=("random", "imagenet", "mae", "imagenet_mae"), default=None)
     parser.add_argument("--mae-checkpoint", type=Path, default=None)
+    parser.add_argument("--imagenet-mae-checkpoint", type=Path, default=None)
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--num-workers", type=int, default=None)
@@ -221,8 +222,15 @@ def resolve_settings(config, args):
     checkpoint = args.mae_checkpoint if args.mae_checkpoint is not None else model.get("mae_checkpoint")
     if model["architecture"] not in ("resnet18", "vit_b_16"):
         raise ValueError("architecture must be resnet18 or vit_b_16.")
-    if model["initialization"] not in ("random", "imagenet", "mae"):
-        raise ValueError("initialization must be random, imagenet or mae.")
+    if model["initialization"] not in ("random", "imagenet", "mae", "imagenet_mae"):
+        raise ValueError("initialization must be random, imagenet, mae or imagenet_mae.")
+    imagenet_mae_checkpoint = args.imagenet_mae_checkpoint
+    if model["initialization"] == "imagenet_mae":
+        if model["architecture"] != "vit_b_16" or not imagenet_mae_checkpoint or checkpoint:
+            raise ValueError("ImageNet MAE requires vit_b_16, --imagenet-mae-checkpoint and no --mae-checkpoint.")
+        model["imagenet_mae_checkpoint"] = str(imagenet_mae_checkpoint.expanduser().resolve(strict=True))
+    elif imagenet_mae_checkpoint:
+        raise ValueError("--imagenet-mae-checkpoint requires initialization=imagenet_mae.")
     if model["initialization"] == "mae":
         if model["architecture"] != "vit_b_16" or not checkpoint:
             raise ValueError("MAE initialization requires vit_b_16 and --mae-checkpoint.")
@@ -263,7 +271,7 @@ def resolve_settings(config, args):
         raise ValueError("The ResNet baseline uses constant LR; warmup_epochs must be 0.")
     if model["architecture"] == "vit_b_16" and settings["image_size"] % 16:
         raise ValueError("ViT image_size must be divisible by 16.")
-    if model["architecture"] == "vit_b_16" and model["initialization"] == "imagenet" and settings["image_size"] != 224:
+    if model["architecture"] == "vit_b_16" and model["initialization"] in ("imagenet", "imagenet_mae") and settings["image_size"] != 224:
         raise ValueError("ImageNet ViT initialization requires image_size=224.")
     for key in ("learning_rate", "weight_decay", "endothelium_precision_target"):
         if type(settings.get(key)) not in (int, float) or not math.isfinite(settings[key]):
@@ -378,6 +386,17 @@ def initialize_mae(model, checkpoint_path, manifests, raw_root, preprocessing, s
             "missing_keys": report["missing_keys"], "unexpected_keys": report["unexpected_keys"]}
 
 
+def initialize_imagenet_mae(model, checkpoint_path):
+    import torch
+    from conlayer_models import load_imagenet_mae_encoder
+
+    path = Path(checkpoint_path)
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    report = load_imagenet_mae_encoder(model, checkpoint)
+    return {"type": "imagenet_mae", "source": "facebookresearch/mae ViT-Base pre-trained checkpoint",
+            "checkpoint": str(path), "sha256": file_sha256(path), **report}
+
+
 def learning_rate_at(progress, settings):
     base = settings["learning_rate"]
     if settings["optimizer"] == "adam":
@@ -484,7 +503,7 @@ def main(argv=None):
                      "resize": "bilinear", "horizontal_flip_probability": 0.5,
                      "vertical_flip_probability": 0.5, "rotation_degrees": 10}
     model = build_model(len(class_names), model_cfg["architecture"],
-                        "random" if model_cfg["initialization"] == "mae" else model_cfg["initialization"],
+                        "random" if model_cfg["initialization"] in ("mae", "imagenet_mae") else model_cfg["initialization"],
                         image_size)
     if model_cfg["architecture"] == "vit_b_16":
         # Match the new head across random/ImageNet/MAE encoder comparisons.
@@ -495,6 +514,8 @@ def main(argv=None):
     if model_cfg["initialization"] == "mae":
         initialization_source.update(initialize_mae(
             model, model_cfg["mae_checkpoint"], manifest_summary, raw_root, preprocessing, args.smoke_test))
+    elif model_cfg["initialization"] == "imagenet_mae":
+        initialization_source = initialize_imagenet_mae(model, model_cfg["imagenet_mae_checkpoint"])
     model = model.to(device)
     if not all(parameter.requires_grad for parameter in model.parameters()):
         raise RuntimeError("Classification fine-tuning must update both encoder and head.")
