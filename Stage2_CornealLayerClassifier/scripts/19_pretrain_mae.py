@@ -11,6 +11,11 @@ Future review milestones may be added on resume with unchanged training settings
 The original run_config.json is retained; resume changes are recorded in the
 checkpoint and training_history.json.
 
+Use --initialization imagenet_mae and --imagenet-mae-checkpoint for additional
+IVCM MAE pretraining from the official ViT-Base encoder. The decoder starts
+randomly. Resume restores this run's model/optimizer/RNG, without reloading the
+original ImageNet file; its identity is retained in every checkpoint.
+
 PyTorch imports are delayed so --help and metadata checks work without a local
 ML installation. This script does not install packages or download weights.
 """
@@ -57,6 +62,9 @@ def parse_args(argv=None):
     parser.add_argument("--manifest-dir", type=Path, required=True,
                         help="Existing directory containing train/val/test_layers.csv.")
     parser.add_argument("--run-name", required=True, help="A new experiment directory name.")
+    parser.add_argument("--initialization", choices=("random", "imagenet_mae"), default=None)
+    parser.add_argument("--imagenet-mae-checkpoint", type=Path, default=None,
+                        help="Official mae_pretrain_vit_base.pth; encoder only, decoder stays random.")
     parser.add_argument("--epochs", type=int, default=None, help="Explicit training budget.")
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--num-workers", type=int, default=None)
@@ -86,6 +94,22 @@ def load_settings(args):
         raise ValueError("smoke-test cannot be combined with resume or epochs.")
 
     settings = dict(config.get("mae_pretraining", {}))
+    settings["initialization"] = args.initialization or settings.get("initialization", "random")
+    initial_checkpoint = (args.imagenet_mae_checkpoint if args.imagenet_mae_checkpoint is not None
+                          else settings.get("imagenet_mae_checkpoint"))
+    if settings["initialization"] not in ("random", "imagenet_mae"):
+        raise ValueError("MAE initialization must be random or imagenet_mae.")
+    if settings["initialization"] == "imagenet_mae":
+        if not initial_checkpoint:
+            raise ValueError("ImageNet MAE initialization requires --imagenet-mae-checkpoint.")
+        initial_checkpoint = Path(initial_checkpoint).expanduser().resolve()
+        if not args.resume and not initial_checkpoint.is_file():
+            raise FileNotFoundError(f"ImageNet MAE checkpoint not found: {initial_checkpoint}")
+        settings["imagenet_mae_checkpoint"] = str(initial_checkpoint)
+    else:
+        if initial_checkpoint:
+            raise ValueError("--imagenet-mae-checkpoint requires initialization=imagenet_mae.")
+        settings["imagenet_mae_checkpoint"] = None
     for argument, key in ((args.epochs, "num_epochs"), (args.batch_size, "batch_size"),
                           (args.num_workers, "num_workers"), (args.warmup_epochs, "warmup_epochs")):
         if argument is not None:
@@ -105,6 +129,8 @@ def load_settings(args):
         raise ValueError("seed must be less than 2**32 for NumPy seeding.")
     if settings["image_size"] % 16 or (settings["image_size"] // 16) ** 2 < 2:
         raise ValueError("image_size must be divisible by 16 and contain at least two patches.")
+    if settings["initialization"] == "imagenet_mae" and settings["image_size"] != 224:
+        raise ValueError("The official ImageNet MAE ViT-Base checkpoint requires image_size=224.")
     if settings["warmup_epochs"] >= settings["num_epochs"]:
         raise ValueError("warmup-epochs must be smaller than epochs; use 0 for a short pilot.")
     milestones = settings.get("milestone_epochs", [])
@@ -262,6 +288,33 @@ def save_torch_atomic(payload, path):
     temporary = path.with_name(path.name + ".tmp")
     torch.save(payload, temporary)
     os.replace(temporary, path)
+
+
+def initialize_pretraining(model, settings, resume_checkpoint=None):
+    """Transfer only a fresh run's encoder; resume never reads the source file."""
+    if resume_checkpoint is not None:
+        source = resume_checkpoint.get("run_spec", {}).get("initialization_source")
+        if not isinstance(source, dict) or source.get("type") != settings["initialization"]:
+            raise ValueError("Resume checkpoint initialization does not match the requested MAE experiment.")
+        return copy.deepcopy(source)
+    if settings["initialization"] == "random":
+        return {"type": "random", "decoder_initialization": "random"}
+
+    import torch
+    from conlayer_models import load_imagenet_mae_encoder
+
+    path = Path(settings["imagenet_mae_checkpoint"])
+    # Hash and load the same open file; the source checkpoint is read-only.
+    with path.open("rb") as handle:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+        handle.seek(0)
+        checkpoint = torch.load(handle, map_location="cpu", weights_only=True)
+    report = load_imagenet_mae_encoder(model, checkpoint)
+    return {"type": "imagenet_mae", "source": "facebookresearch/mae ViT-Base pre-trained checkpoint",
+            "checkpoint": str(path), "sha256": digest.hexdigest(),
+            "decoder_initialization": "random", **report}
 
 
 def configure_logger(run_dir):
@@ -493,10 +546,19 @@ def main(argv=None):
         "vertical_flip_probability": 0.5, "rotation_degrees": 10,
         "mean": list(MEAN), "std": list(STD),
     }
+    checkpoint = None
+    if args.resume:
+        checkpoint = torch.load(run_dir / "checkpoints" / "latest_checkpoint.pth",
+                                map_location="cpu", weights_only=True)
+    # Build first, then transfer: the constructor must never overwrite loaded
+    # weights or reset the official position embeddings to native positions.
+    model = build_mae(image_size=settings["image_size"], mask_ratio=settings["mask_ratio"])
+    initialization_source = initialize_pretraining(model, settings, checkpoint)
     run_spec = {
         "run_name": args.run_name, "mode": "smoke" if args.smoke_test else "pretraining",
         "profile": profile, "raw_image_root": str(raw_root), "manifest_dir": str(manifest_dir),
         "settings": settings, "manifests": manifest_summary, "preprocessing": preprocessing,
+        "initialization_source": initialization_source,
         "optimizer": {"name": "AdamW", "betas": [0.9, 0.95], "lr_scaling": "none",
                       "weight_decay_excludes": "bias_and_1d_parameters"},
         "schedule": "per_batch_linear_warmup_then_cosine", "device": str(device),
@@ -507,12 +569,9 @@ def main(argv=None):
         },
     }
     provenance = git_provenance()
-    checkpoint = None
     start_epoch = 0
     resume_events = []
     if args.resume:
-        checkpoint = torch.load(run_dir / "checkpoints" / "latest_checkpoint.pth",
-                                map_location="cpu", weights_only=True)
         start_epoch = validate_resume(checkpoint, run_spec)
         resume_events = copy.deepcopy(checkpoint.get("resume_events", []))
         if checkpoint["run_spec"] != run_spec:
@@ -537,7 +596,7 @@ def main(argv=None):
         num_workers=settings["num_workers"], pin_memory=device.type == "cuda",
         drop_last=False, worker_init_fn=seed_worker, generator=generator, persistent_workers=False,
     )
-    model = build_mae(image_size=settings["image_size"], mask_ratio=settings["mask_ratio"]).to(device)
+    model = model.to(device)
     decay, no_decay = [], []
     for name, parameter in model.named_parameters():
         if parameter.requires_grad:
@@ -568,6 +627,7 @@ def main(argv=None):
     logger = configure_logger(run_dir)
     stage_target_epoch = stage_end_epoch(start_epoch, settings, run_spec["mode"])
     logger.info(f"Mode: {run_spec['mode']}; device: {device}; AMP: {settings['amp']}")
+    logger.info(f"Encoder initialization: {initialization_source}")
     logger.info(f"Manifest counts (images/patients): {manifest_summary}")
     logger.info(f"Training images in this run: {len(dataset)}; labels ignored")
     logger.info(f"Output: {run_dir}; completed epochs: {start_epoch}")
@@ -587,6 +647,7 @@ def main(argv=None):
             "run_name": args.run_name, "mode": run_spec["mode"],
             "completed_epochs": completed_epochs, "global_step": global_step,
             "preprocessing": preprocessing, "provenance": provenance,
+            "initialization_source": initialization_source,
             "resume_events": resume_events,
         }
         encoder_payload = model.encoder_checkpoint()
@@ -615,6 +676,7 @@ def main(argv=None):
             "total_epochs": settings["num_epochs"], "global_step": global_step, "history": history,
             "stage_target_epoch": stage_target_epoch,
             "active_milestone_epochs": settings["milestone_epochs"], "resume_events": resume_events,
+            "initialization_source": initialization_source,
             "last_epoch_training_seconds": history[-1].get("training_seconds"),
             "last_checkpoint_seconds": checkpoint_seconds, "last_milestone_seconds": milestone_seconds,
             "estimated_remaining_seconds": remaining, "estimated_remaining": format_duration(remaining),

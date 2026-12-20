@@ -59,6 +59,8 @@
     "amp": true
   },
   "mae_pretraining": {
+    "initialization": "random",
+    "imagenet_mae_checkpoint": null,
     "seed": 42,
     "image_size": 224,
     "batch_size": 32,

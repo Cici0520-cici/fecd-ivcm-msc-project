@@ -349,6 +349,8 @@ def validate_mae_context(encoder, training, manifests, raw_root, preprocessing, 
     if (info.get("run_name") != spec.get("run_name") or completed != training.get("completed_epochs")
             or steps != training.get("global_step")):
         raise ValueError("Encoder and latest checkpoint belong to different saved states.")
+    if info.get("initialization_source") != spec.get("initialization_source"):
+        raise ValueError("Encoder and training checkpoint have different pretraining initialization sources.")
     if spec.get("manifests") != manifests or spec.get("raw_image_root") != str(raw_root):
         raise ValueError("MAE pretraining data differs from this patient split or raw_image_root.")
     for key in ("mode", "image_size", "mean", "std"):
@@ -380,6 +382,7 @@ def initialize_mae(model, checkpoint_path, manifests, raw_root, preprocessing, s
             raise ValueError(f"Encoder export does not match the paired training checkpoint: {key}.")
     report = load_mae_encoder(model, encoder)
     return {"checkpoint": str(path), "sha256": file_sha256(path), "training_info": info,
+            "pretraining_initialization": paired["run_spec"].get("initialization_source", {"type": "random"}),
             "pretraining_config": encoder.get("pretraining_config"),
             "manifests": paired["run_spec"]["manifests"],
             "loaded_parameter_keys": len(report["loaded_keys"]),

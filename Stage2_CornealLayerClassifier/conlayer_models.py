@@ -2,8 +2,9 @@
 
 Callers supply floating-point RGB tensors shaped [B, 3, image_size, image_size].
 Image decoding and consistent input normalization belong to the data pipeline.
-Importing this module does not start training or download weights. ImageNet
-weights are requested only by explicitly passing initialization="imagenet".
+Importing this module does not start training or download weights. Supervised
+ImageNet weights are requested only by initialization="imagenet". Official MAE
+weights are supplied separately through load_imagenet_mae_encoder().
 
 The MAE uses masked pixel MSE with within-patch target normalization. Its
 encoder and decoder use fixed 2D sin/cos
@@ -402,14 +403,16 @@ def load_mae_encoder(classifier: nn.Module, checkpoint: Mapping) -> Dict[str, An
     }
 
 
-def load_imagenet_mae_encoder(classifier: nn.Module, checkpoint: Mapping) -> Dict[str, Any]:
+def load_imagenet_mae_encoder(model: nn.Module, checkpoint: Mapping) -> Dict[str, Any]:
     """Load the official facebookresearch/mae ViT-Base pretraining encoder.
 
     Every source tensor must map to exactly one native encoder tensor. Validate
-    the complete mapping before changing the classifier; its head is untouched.
+    the complete mapping before changing the model. A classifier's head and an
+    MAE's decoder are untouched. Call after construction: MAE construction
+    initializes its encoder, including fixed positions, before this transfer.
     """
-    if not isinstance(classifier, ViTClassifier) or classifier.encoder.image_size != 224:
-        raise ValueError("ImageNet MAE requires a 224-pixel ViT-B/16 classifier.")
+    if not isinstance(model, (ViTClassifier, MaskedAutoencoder)) or model.encoder.image_size != 224:
+        raise ValueError("ImageNet MAE requires a 224-pixel ViT-B/16 classifier or MAE.")
     if not isinstance(checkpoint, Mapping) or set(checkpoint) != {"model"}:
         raise ValueError("Expected the official pretraining checkpoint with a single 'model' entry.")
     source = checkpoint["model"]
@@ -432,7 +435,7 @@ def load_imagenet_mae_encoder(classifier: nn.Module, checkpoint: Mapping) -> Dic
     for layer in range(12):
         for upstream, native in suffixes.items():
             mapping[f"blocks.{layer}.{upstream}"] = f"encoder.layers.encoder_layer_{layer}.{native}"
-    expected = classifier.encoder.state_dict()
+    expected = model.encoder.state_dict()
     if set(source) != set(mapping) or set(mapping.values()) != set(expected):
         raise ValueError(f"Encoder key mismatch: source missing={sorted(set(mapping)-set(source))}, "
                          f"source extra={sorted(set(source)-set(mapping))}, "
@@ -445,5 +448,5 @@ def load_imagenet_mae_encoder(classifier: nn.Module, checkpoint: Mapping) -> Dic
         if not torch.isfinite(value).all().item():
             raise ValueError(f"Non-finite source tensor: {source_name}.")
         converted[target_name] = value
-    classifier.encoder.load_state_dict(converted, strict=True)
+    model.encoder.load_state_dict(converted, strict=True)
     return {"loaded_parameter_keys": len(converted), "missing_keys": [], "unexpected_keys": []}
